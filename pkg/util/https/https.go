@@ -15,6 +15,7 @@
 package https
 
 import (
+	"io"
 	"io/ioutil"
 	"net/http"
 
@@ -23,6 +24,8 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const maxLoggedRequestBodyBytes int64 = 64 << 10 // 64KiB
+
 // ErrorHandlerFunc is a http handler that can return an error
 // for standard logging and a 500 response
 type ErrorHandlerFunc func(http.ResponseWriter, *http.Request) error
@@ -30,11 +33,18 @@ type ErrorHandlerFunc func(http.ResponseWriter, *http.Request) error
 // FourZeroFour is the standard 404 handler.
 func FourZeroFour(logger *logrus.Entry, w http.ResponseWriter, r *http.Request) {
 	f := ErrorHTTPHandler(logger, func(writer http.ResponseWriter, request *http.Request) error {
-		body, err := ioutil.ReadAll(r.Body)
+		// Ensure we don't allow an unbounded body read (DoS / memory pressure) just for logging.
+		// Close early so we don't leak resources on error paths.
+		defer r.Body.Close() // nolint: errcheck
+
+		body, err := ioutil.ReadAll(io.LimitReader(r.Body, maxLoggedRequestBodyBytes+1))
 		if err != nil {
 			return errors.Wrap(err, "error in default handler")
 		}
-		defer r.Body.Close() // nolint: errcheck
+
+		if int64(len(body)) > maxLoggedRequestBodyBytes {
+			body = body[:maxLoggedRequestBodyBytes]
+		}
 
 		LogRequest(logger, r).WithField("body", string(body)).Warn("404")
 		http.NotFound(w, r)

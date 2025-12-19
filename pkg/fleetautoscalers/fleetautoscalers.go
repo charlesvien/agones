@@ -17,15 +17,16 @@
 package fleetautoscalers
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"math"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	agonesv1 "agones.dev/agones/pkg/apis/agones/v1"
@@ -35,9 +36,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 )
 
-var client = http.Client{
-	Timeout: 15 * time.Second,
-}
+const (
+	webhookRequestTimeout       = 15 * time.Second
+	maxWebhookResponseBodyBytes = 1 << 20 // 1MiB
+)
 
 // computeDesiredFleetSize computes the new desired size of the given fleet
 func computeDesiredFleetSize(fas *autoscalingv1.FleetAutoscaler, f *agonesv1.Fleet) (int32, bool, error) {
@@ -51,7 +53,7 @@ func computeDesiredFleetSize(fas *autoscalingv1.FleetAutoscaler, f *agonesv1.Fle
 	return 0, false, errors.New("wrong policy type, should be one of: Buffer, Webhook")
 }
 
-// buildURLFromWebhookPolicy - build URL for Webhook and set CARoot for client Transport
+// buildURLFromWebhookPolicy - build URL for Webhook.
 func buildURLFromWebhookPolicy(w *autoscalingv1.WebhookPolicy) (u *url.URL, err error) {
 	if w.URL != nil && w.Service != nil {
 		return nil, errors.New("service and URL cannot be used simultaneously")
@@ -60,10 +62,6 @@ func buildURLFromWebhookPolicy(w *autoscalingv1.WebhookPolicy) (u *url.URL, err 
 	scheme := "http"
 	if w.CABundle != nil {
 		scheme = "https"
-
-		if err := setCABundle(w.CABundle); err != nil {
-			return nil, err
-		}
 	}
 
 	if w.URL != nil {
@@ -108,19 +106,18 @@ func createURL(scheme, name, namespace, path string, port *int32) *url.URL {
 	}
 }
 
-func setCABundle(caBundle []byte) error {
+func newTransportFromCABundle(caBundle []byte) (*http.Transport, error) {
 	// We can have multiple fleetautoscalers with different CABundles defined,
-	// so we switch client.Transport before each POST request
+	// so we MUST NOT mutate any global client transport.
 	rootCAs := x509.NewCertPool()
 	if ok := rootCAs.AppendCertsFromPEM(caBundle); !ok {
-		return errors.New("no certs were appended from caBundle")
+		return nil, errors.New("no certs were appended from caBundle")
 	}
-	client.Transport = &http.Transport{
+	return &http.Transport{
 		TLSClientConfig: &tls.Config{
 			RootCAs: rootCAs,
 		},
-	}
-	return nil
+	}, nil
 }
 
 func applyWebhookPolicy(w *autoscalingv1.WebhookPolicy, f *agonesv1.Fleet) (replicas int32, limited bool, err error) {
@@ -152,11 +149,17 @@ func applyWebhookPolicy(w *autoscalingv1.WebhookPolicy, f *agonesv1.Fleet) (repl
 		return 0, false, err
 	}
 
-	res, err := client.Post(
-		u.String(),
-		"application/json",
-		strings.NewReader(string(b)),
-	)
+	httpClient := &http.Client{Timeout: webhookRequestTimeout}
+	if w.CABundle != nil {
+		transport, terr := newTransportFromCABundle(w.CABundle)
+		if terr != nil {
+			return 0, false, terr
+		}
+		httpClient.Transport = transport
+	}
+
+	// Avoid string conversion (extra allocation + copy) by streaming bytes directly.
+	res, err := httpClient.Post(u.String(), "application/json", bytes.NewReader(b))
 	if err != nil {
 		return 0, false, err
 	}
@@ -173,9 +176,14 @@ func applyWebhookPolicy(w *autoscalingv1.WebhookPolicy, f *agonesv1.Fleet) (repl
 	if res.StatusCode != http.StatusOK {
 		return 0, false, fmt.Errorf("bad status code %d from the server: %s", res.StatusCode, u.String())
 	}
-	result, err := ioutil.ReadAll(res.Body)
+
+	// Bound the response body read to avoid memory exhaustion on a misbehaving webhook.
+	result, err := ioutil.ReadAll(io.LimitReader(res.Body, maxWebhookResponseBodyBytes+1))
 	if err != nil {
 		return 0, false, err
+	}
+	if len(result) > maxWebhookResponseBodyBytes {
+		return 0, false, fmt.Errorf("webhook response body too large (>%d bytes) from the server: %s", maxWebhookResponseBodyBytes, u.String())
 	}
 
 	var faResp autoscalingv1.FleetAutoscaleReview

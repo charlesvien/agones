@@ -165,18 +165,34 @@ func avgWeight(policies []*GameServerAllocationPolicy) int {
 
 // selectRandomWeighted selects a ClusterConnectionInfo info from a weighted list of ClusterConnectionInfo
 func selectRandomWeighted(connections []*ClusterConnectionInfo, weights []int) *ClusterConnectionInfo {
+	if len(connections) == 0 {
+		return nil
+	}
+	if len(connections) != len(weights) {
+		// Programming error; avoid panics/out-of-bounds.
+		return nil
+	}
+
 	sum := 0
 	for _, weight := range weights {
+		if weight < 0 {
+			weight = 0
+		}
 		sum += weight
 	}
 
 	if sum <= 0 {
+		// No eligible clusters for weighted selection (e.g. all weights are 0).
+		// Returning nil signals the iterator to move to the next priority.
 		return nil
 	}
 
 	randValue := rand.Intn(sum)
 	sum = 0
 	for i, weight := range weights {
+		if weight < 0 {
+			weight = 0
+		}
 		sum += weight
 		if randValue < sum {
 			return connections[i]
